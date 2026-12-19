@@ -1,20 +1,30 @@
 <?php
 
 /*
-| Proven against recording fake transports: every register byte the chip would
-| see, every byte it would answer. Nothing here touches a bus. The live checks
-| are an ADXL343 on a Raspberry Pi's I2C bus and an ADXL345 on an FT232H's SPI.
+| Proven against FakeADXLChip, the register map as both data sheets give it, behind a fake I2C or SPI bus that
+| logs each transaction it is handed. Nothing here touches a bus. The live checks are the ADXL343 on the Pi Zero's
+| I2C bus and the ADXL345 on the FT232H's SPI.
 */
 
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL343;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL345;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\ConfigPathVessel;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeADXLChip;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeADXLOnI2C;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeADXLOnSPI;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeDigitalIOConnectionDriver;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeI2CConnectionDriver;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeInterruptPin;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeSPIConnectionDriver;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Transports\ADXL34xI2CTransport;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Transports\ADXL34xSPITransport;
 use GeneralPurposeIO\Digital\DigitalOConnectionManager;
 use GeneralPurposeIO\I2C\I2CConnectionManager;
 use GeneralPurposeIO\IntegratedCircuits\CircuitRegistry;
 use GeneralPurposeIO\SPI\SPIConnectionManager;
 use Voyager\Config\Repository;
+use Voyager\Contracts\IOPools\Loop as LoopInterface;
+use Voyager\Contracts\IOPools\MailHandler;
 use Voyager\IOPools\EventLoop;
 use Voyager\IOPools\LoopWaiter;
 use Voyager\IOPools\PromiseEngines\GuzzlePromiseEngine;
@@ -40,36 +50,9 @@ if (! function_exists('config')) {
     }
 }
 
-/*
-| What boot reads, in order: DEVID, the six data bytes (clearing a leftover
-| DATA_READY), BW_RATE, then INT_SOURCE until DATA_READY. The scripted answers
-| say 100 Hz and a fresh sample at the first INT_SOURCE read.
-*/
-const BOOT_READS = 4;
-
-/** @return list<list<int>> */
-function bootI2CReplies(): array
-{
-    return [[0xE5], [0, 0, 0, 0, 0, 0], [0x0A], [0x80]];
-}
-
-/** @return list<list<int>> the same answers as MISO frames: a dummy byte under the address byte, then the data */
-function bootSPIReplies(): array
-{
-    return array_map(fn (array $reply): array => [0xFF, ...$reply], bootI2CReplies());
-}
-
-/** A loop on the select backend, the way IOPools builds one. */
-function testLoop(int $pace_ms = 16): EventLoop
-{
-    $registry = new ResourceRegistry;
-
-    return new EventLoop($registry, new LoopWaiter($registry, new StreamSelectWaiterBackend, $pace_ms * 1_000_000), new GuzzlePromiseEngine);
-}
-
 /**
- * The shared container as an app sets it up: config, the circuit catalog, and the three protocol managers, each
- * with a 'fake' driver.
+ * The shared container as an app sets it up: config, the circuit catalog, and the three protocol managers, each with
+ * a 'fake' driver.
  *
  * @return array{i2c: FakeI2CConnectionDriver, spi: FakeSPIConnectionDriver, digital: FakeDigitalIOConnectionDriver, app: ConfigPathVessel}
  */
@@ -80,18 +63,67 @@ function fakeBench(array $config = []): array
     $app->registerInstance('circuit', new CircuitRegistry);
     ControlPanel::setInstance($app);
 
-    $bench = [
-        'i2c' => new FakeI2CConnectionDriver,
-        'spi' => new FakeSPIConnectionDriver,
-        'digital' => new FakeDigitalIOConnectionDriver,
-        'app' => $app,
-    ];
-
+    $bench = ['i2c' => new FakeI2CConnectionDriver, 'spi' => new FakeSPIConnectionDriver, 'digital' => new FakeDigitalIOConnectionDriver, 'app' => $app];
     $app->registerInstance('gpio.i2c', (new I2CConnectionManager($app))->extend('fake', fn () => $bench['i2c']));
     $app->registerInstance('gpio.spi', (new SPIConnectionManager($app))->extend('fake', fn () => $bench['spi']));
     $app->registerInstance('gpio.digital', (new DigitalOConnectionManager($app))->extend('fake', fn () => $bench['digital']));
 
     return $bench;
+}
+
+/**
+ * An ADXL343 over I2C on a FakeADXLChip set up by $setup, booted unless told not to, with INT pins where given.
+ *
+ * @return array{ADXL343, FakeADXLChip}
+ */
+function overI2C(?Closure $setup = null, bool $boot = true, ?FakeInterruptPin $int1 = null, ?FakeInterruptPin $int2 = null): array
+{
+    $chip = new FakeADXLChip;
+    $setup?->__invoke($chip);
+    $int1 && $chip->attach(1, $int1->boundTo('gpio0'));
+    $int2 && $chip->attach(2, $int2->boundTo('gpio0'));
+
+    return [new ADXL343(new ADXL34xI2CTransport(new FakeADXLOnI2C($chip), $int1, $int2), boot_now: $boot), $chip];
+}
+
+/**
+ * An ADXL345 over SPI on a FakeADXLChip.
+ *
+ * @return array{ADXL345, FakeADXLChip, FakeADXLOnSPI}
+ */
+function overSPI(?Closure $setup = null, bool $boot = true): array
+{
+    $chip = new FakeADXLChip;
+    $setup?->__invoke($chip);
+    $bus = new FakeADXLOnSPI($chip);
+
+    return [new ADXL345(new ADXL34xSPITransport($bus), boot_now: $boot), $chip, $bus];
+}
+
+/**
+ * A loop on the select backend, the way IOPools builds one, whose mail lands in $mail. The first delivery stops it;
+ * so does a second passing.
+ *
+ * @param  list<object>  $mail
+ */
+function testLoop(array &$mail): EventLoop
+{
+    $registry = new ResourceRegistry;
+    $handler = new class($mail) implements MailHandler
+    {
+        public function __construct(private array &$mail) {}
+
+        public function handOff(array $mail, LoopInterface $loop): void
+        {
+            array_push($this->mail, ...$mail);
+            $loop->stop();
+        }
+    };
+
+    $loop = new EventLoop($registry, new LoopWaiter($registry, new StreamSelectWaiterBackend, 1_000_000), new GuzzlePromiseEngine, $handler);
+    $loop->at(1.0, fn () => $loop->stop());
+
+    return $loop;
 }
 
 pest()->afterEach(function (): void {

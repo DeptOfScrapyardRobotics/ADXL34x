@@ -1,50 +1,53 @@
 ---
 type: Runbook
 title: Hardware smoke
-description: Proving a change on the two benches — Pi 5 ADXL343 over I2C, FT232H ADXL345 over SPI — with scratch scripts booted through the real providers.
+description: Proving a change on the two benches — the Pi Zero 2 W's ADXL343 over I2C through a sketch in a bench app, and the FT232H's ADXL345 over SPI through a scratch script.
 tags: [hardware, smoke, raspberry-pi, ft232h, i2c, spi]
 status: draft
-generated: { by: claude-opus/5.5, at: 2026-10-04T17:49:45Z }
+generated: { by: claude-opus/5.5, at: 2026-12-15T12:00:00Z }
 sources:
-  - id: factories
-    resource: src/Concerns/ConjuresADXL34x.php
-    title: ConjuresADXL34x
+  - id: base
+    resource: src/ADXL34x.php
+    title: ADXL34x
   - id: interrupts
-    resource: src/ADXL345/ADXL345Interrupts.php
-    title: ADXL345Interrupts
+    resource: src/ADXL34xInterrupts.php
+    title: ADXL34xInterrupts
 ---
 
 # Rule
 
-Pest suite stays hardware-free. Chips are proven by scratch scripts outside the repo, never committed.
+The Pest suite stays hardware-free. The chips are proven by a sketch or a script outside this repo, never committed here.
 
 # Benches
 
 | Bench | Chip | Bus | INT |
 |---|---|---|---|
-| Raspberry Pi 5 (`fnk`), driver `native` | ADXL343 | I2C bus 1, 0x53 | INT1 → GPIO24 (gpiochip 0); INT2 not wired |
-| Mac + FT232H (0403:6014), driver `usb` | ADXL345 | SPI, `chip_select` 0 = D4 (GPIO0) | INT1 → D5 (pin 1), INT2 → D6 (pin 2) |
+| Raspberry Pi Zero 2 W (`pi0`), driver `native` | ADXL343 | I2C bus 1, `0x53` | INT1 → GPIO12; INT2 not wired |
+| Mac + FT232H, driver `ftdi` | ADXL345 | SPI mode 3, 5 MHz, chip select 3 (D7) | INT1 → C0 (pin 4), INT2 → C1 (pin 5) |
 
-FT232H breakout's I2C switch ties D1 to D2: off for SPI.
+The Pi Zero also carries a hat whose joystick uses GPIO26; keep the INT wire off the hat's pins. The FT232H also carries a GC9A01 on chip select 0 (D4), DC on D5 and RST on D6; neither chip is selected while the other talks.
 
-# Scratch project
+# Pi Zero: a sketch in a bench app
 
-Composer project outside the repo: this package by path repo, the adapter (`microscrap/scrapyard-linux` or `microscrap/scrapyard-usb`), `gpio/digital`, `gpio/i2c`, `gpio/spi`, `venusian-voyager/io-pools`, `venusian-voyager/config`. A package or extension version not yet on Packagist → path repo / `--ignore-platform-req` in the scratch project only. Extension 0.10 not installed system-wide → build it in scratch, run `php -n -d extension=<scratch>/modules/<ext>.so`.
+A Venusian app with `ScrapyardIOServiceProvider`, `ScrapyardLinuxServiceProvider` and `ADXL34xServiceProvider`, and `config/circuits/adxl343.php` naming `native`, device 1, slave `0x53`, `int1` enabled on `native`, device 0 (gpiochip0), pin 12. Run it with `RUNNER=rocket`. The sketch:
 
-Boot like an app: a stub `FrameworkCore` container with `config`, `registerInstance(Loop::class, $loop)`, then `register()` + `boot()` of `I2CServiceProvider`, `SPIServiceProvider`, `DigitalIOServiceProvider`, `UARTServiceProvider`, `PWMServiceProvider`, `IntegratedCircuitsServiceProvider`, the adapter's provider, `ADXL34xServiceProvider`. Define `config()` over the container's repository if the scratch project has no Venusian core (`CircuitRegistry::conjure()` calls it). Then `app('circuit')->conjure('adxl343' | 'adxl345')`.
+1. `app('circuit')->conjure('adxl343')`, timed; DEVID, POWER_CTL, BW_RATE, DATA_FORMAT, INT_SOURCE.
+2. Five `measure()` calls, timed.
+3. STREAM with a watermark of 16, 400 ms, then `drain()`, timed; back to BYPASS.
+4. `selfTest()`: each axis's change against its limits.
+5. DATA_READY routed to each line in turn, `wait(200)` several times: the time from the edge to the return.
+6. 25 Hz, DATA_READY on INT1, `attach(app('event-loop'))`; count the mail for 2 s and the gaps between edges.
 
-Pi copy: `COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --exclude vendor --exclude .git -czf - … | fnk 'tar -xzf - -C ~/adxl-smoke'`; remove `~/adxl-smoke` after.
+A `calibrate()` sketch reads the mean of 32 samples, calibrates, reads it again and puts the offsets back.
 
-# Checks
+# FT232H: a script
 
-1. `conjure()` → `hasBooted()`, `device_id` 0xE5, `acceleration()` non-zero right after boot (first-sample wait).
-2. `data_rate = HZ12p5`; route DATA_READY to INT1, then INT2 (`interrupt_map`); count rising edges on each wired pin while reading `raw()` every 10 ms. Each line edges only its own pin.
-3. `interrupts()->wait(1000)` × 5, reading `raw()` after each: event on the routed line, gaps ≈ 80 ms.
-4. `interrupts()->every($loop, 0.005)` + DATA_READY handler reading `raw()`, `$loop->at(2.0, stop)`, `run()`: ≈ 25 events.
-5. `active_interrupts = none()`, `close()`.
+ext-ftdi 0.12 loaded in the PHP in use; `scrapyard-ftdi` and this package installed in a workbench. The script builds what `spi()` builds, in the same order: `connectTo('ft232h')->mode(SPIMode::MODE_3)->speed(5_000_000)->register()`, `device('ft232h', 3)`, then `input('ft232h', 4)` and `input('ft232h', 5)`, and the chip on an `ADXL34xSPITransport` over them. Then the steps above, with its own `EventLoop` and a `MailHandler` that keeps the mail. `disconnect('ft232h')` in a `finally`.
 
-Expected numbers: [interrupts live reference](/interrupts.md#live-reference).
+The engine drives only D0, D1 and D3 until a pin is claimed, so the INT outputs on C0 and C1 are never driven against. Do not run `scrapyard-ftdi`'s `SPI/LoopbackTest` on this bench: it drives C0 and C1.
+
+Expected numbers: [measuring live reference](/measuring.md#live-reference), [interrupts live reference](/interrupts.md#live-reference).
 
 # Related
 
-* [interrupts](/interrupts.md) · [connecting](/connecting.md)
+* [measuring](/measuring.md) · [interrupts](/interrupts.md)

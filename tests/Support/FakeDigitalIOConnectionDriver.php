@@ -8,7 +8,7 @@ use GeneralPurposeIO\Digital\DigitalIOConnectionDriver;
 use GeneralPurposeIO\Digital\DigitalIOConnectionFactory;
 use LogicException;
 
-/** Hands out one FakeInterruptPin per device and pin. */
+/** Hands out one FakeInterruptPin per device and pin; a device named 'ftdi' gives sampled pins. */
 final class FakeDigitalIOConnectionDriver extends DigitalIOConnectionDriver
 {
     /** @var list<string|int> every device connectTo() opened */
@@ -16,6 +16,9 @@ final class FakeDigitalIOConnectionDriver extends DigitalIOConnectionDriver
 
     /** @var array<string, FakeInterruptPin> */
     public array $inputs = [];
+
+    /** @var array<string, LineBias> */
+    public array $biases = [];
 
     protected function newConnection(int|string $device): DigitalIOConnectionFactory
     {
@@ -26,12 +29,14 @@ final class FakeDigitalIOConnectionDriver extends DigitalIOConnectionDriver
 
     protected function getInputTransport(string|int $device, int $pin, LineBias $bias = LineBias::AS_IS, bool $active_low = false): FakeInterruptPin
     {
-        return $this->inputs["{$device}:{$pin}"] ??= new FakeInterruptPin($pin);
+        $this->biases["{$device}:{$pin}"] = $bias;
+
+        return $this->inputs["{$device}:{$pin}"] ??= new FakeInterruptPin($pin, $device !== 'ftdi');
     }
 
     protected function getOutputTransport(string|int $device, int $pin): DigitalOutTransport
     {
-        throw new LogicException('The ADXL34x only reads its INT lines.');
+        throw new LogicException('The ADXL34x only reads its INT pins.');
     }
 
     protected function closeConnection(mixed $handle): void {}

@@ -8,31 +8,30 @@ Do **not** create `.okf` folders under `src/*` — knowledge for this package li
 
 ## Where this package sits
 
-`ext-posi` / `ext-ftdi` → `microscrap/*` → `scrapyard-io/framework` (protocol managers, transports, the circuit catalog) → **`dept-of-scrapyard-robotics/adxl34x`** (chip driver) → apps and Surface.
+`ext-chardev` / `ext-ftdi` → `microscrap/scrapyard-*` → `scrapyard-io/framework` (protocol managers, transports, transactions, the circuit catalog) → **`dept-of-scrapyard-robotics/adxl34x`** (sensor driver) → apps.
 
-## Package rules (quick) — 0.10.x
+## Package rules (quick) — 0.12.x
 
-- Composer: `dept-of-scrapyard-robotics/adxl34x` **0.10.0**. PHP `^8.4|^8.5|^8.6`. Namespace `DeptOfScrapyardRobotics\Sensors\ADXL34x\` → `src/`.
-- **Requires split components only**: `gpio/contracts`, `gpio/integrated-circuits`, `gpio/nuts-and-bolts`, `venusian-voyager/contracts`, `venusian-voyager/nuts-and-bolts`, `venusian-voyager/vessel`. Never `scrapyard-io/framework` or `venusian/framework`. Protocol components, io-pools and adapters are `suggest`; requires follow imports (and helper functions such as `byte2bits()`).
-- **Two chips, one register map.** `ADXL345/` and `ADXL343/` are the same tree with names swapped; a change to one is a change to both, tests included. Device id `0xE5` for both.
-- **Chip = `Bootable` + `Sensor`.** Boot confirms DEVID, enters measurement mode, waits for DATA_READY (first fresh sample), applies the constructor's interrupt mask. `close()` releases INT pins only; bus connections belong to their driver.
-- **Factories are the config shape.** `ConjuresADXL34x` gives both chips `i2c()` and `spi()`, whose parameters are exactly a `circuits.<chip>.configs.*` entry's keys; the provider catalogs `adxl343` and `adxl345`, so `app('circuit')->conjure()` builds a booted chip. A new config key = a new factory parameter, and the reverse. Bus first, INT pins after.
-- **SPI is mode 3, ≤ 5 MHz.** `spi()` opens with `SPIMode::MODE_3`, clocks its chip select through the transport's `speed()`, refuses a shared bus in another mode.
-- **Interrupts** go through `$adxl->interrupts()`: wired INT line → edge-driven, unwired → INT_SOURCE polled; `poll()` / `wait()` / `every(Loop)` share one dispatcher. Routing (enable mask, INT_MAP, INT_INVERT) is cached and refreshed by its setters and getters — never write those registers around them. See `.okf/interrupts.md`.
-- **Transports** wrap a framework `I2CTransport` / `SPITransport` behind `ReadWriter`. A refused or short read throws `ADXL34xException`, never returns `false`.
-- **Register breakouts** are `readonly` `DataRegister`s (`toBits` / `fromByte` / `none`); read-modify-write through `with*()` copies so sibling bits survive.
-- **Scale follows the chip**: `scale()` reads DATA_FORMAT; full resolution = 3.9 mg/LSB at every range, 10-bit = the range's step. Nothing caches it.
-- **Reach the framework through the container.** 0.10 has no protocol aliases or facades. Factories resolve `gpio.i2c` / `gpio.spi` / `gpio.digital` from `ControlPanel::getInstance()`; apps call `app('circuit')->conjure()`.
-- **Config** merges under `circuits.adxl343` / `circuits.adxl345`; publish tag `adxl34x-config` → `config/circuits/*.php`. Package defaults are `driver => 'none'`.
-- **Exceptions** descend from `GeneralPurposeIO\Contracts\IntegratedCircuits\CircuitException` → `GPIOLevelException`.
-- Enums int-backed, FULLY UPPERCASE cases. No class constants (limits live in enums such as `ADXL34xSPIClock`). `is_null($x)` over `$x === null`.
+- Composer: `dept-of-scrapyard-robotics/adxl34x` **0.12.0**. PHP `~8.4.27||^8.5.12`. Namespace `DeptOfScrapyardRobotics\Sensors\ADXL34x\` → `src/`.
+- **Requires split components only**: `gpio/contracts`, `gpio/integrated-circuits`, `gpio/nuts-and-bolts`, `venusian-voyager/contracts`, `venusian-voyager/nuts-and-bolts`, `venusian-voyager/vessel`. Never `scrapyard-io/framework` or `venusian/framework`. `gpio/digital`, `gpio/i2c`, `gpio/spi`, `venusian-voyager/io-pools` and the adapters are `suggest`.
+- **One driver, two chips.** `ADXL34x` holds everything; `ADXL343` and `ADXL345` only name their `ADXL34xChip`. Their register maps, reset values, device id, self-test limits and SPI protocol are the same.
+- **Chip = `Bootable` + `Sensor`.** Boot checks DEVID, writes the whole set-up in one transaction, and returns on the first fresh sample. `close()` releases the INT pins only; the bus belongs to its driver.
+- **Every register conversation is a checked transaction** in `ADXL34xTransport`: `read()`, `reads()`, `write()`, `writes()`, `drain()`, and `batch()` to join writes. Never call the bus's own `write()` or `read()`. I2C and SPI differ only in how a register is addressed.
+- **Registers on three levels.** Level 1: a `readonly` `DataRegister` breakout per register, `fromByte()` then `toByte()` gives the byte back, `none()` is the power-on value, and a test proves both. Level 2: a setting that spans registers is one `ADXL34xSetting` in g, ms and s, read or written in one transaction. Level 3: `measure()`, `drain()`, `selfTest()`, `calibrate()`, `interrupts()`. Register steps live on `ADXL34xStep`, timings on `ADXL34xTiming`.
+- **The driver is the chip's only writer.** It keeps what it wrote to DATA_FORMAT, BW_RATE, INT_ENABLE, INT_MAP and FIFO_CTL; write those only through its setters.
+- **Interrupts** go through `$adxl->interrupts()`: one check reads ACT_TAP_STATUS and INT_SOURCE together; DATA_READY, WATERMARK and OVERRUN carry the samples that clear them. On a loop, pins that `WakesOnEdges` wake it; others get a `<name>.sampler` timer; every event is mail. See `.okf/interrupts.md`.
+- **SPI is mode 3, ≤ 5 MHz.** `spi()` opens the bus in mode 3 and refuses a shared bus in another mode.
+- **Factories are the config shape.** `ConjuresADXL34x::i2c()` and `spi()` parameters are exactly a `circuits.adxl34*.configs.*` entry's keys. A new config key = a new factory parameter, and the reverse.
+- **Config** merges under `circuits.adxl343` and `circuits.adxl345`; publish tag `adxl34x-config` → `config/circuits/adxl34*.php`. Package defaults are `driver => 'none'`.
+- **Exceptions** descend from `GeneralPurposeIO\Contracts\IntegratedCircuits\CircuitException`.
+- Enums FULLY UPPERCASE cases. No class constants. `is_null($x)` over `$x === null`.
 
 ## Verification
 
 ```bash
-vendor/bin/pest            # fake buses and pins, a real EventLoop; no hardware
+vendor/bin/pest            # a register model of the chip, fake buses and pins, a real EventLoop; no hardware
 ```
 
-Run it under NTS and ZTS PHP before every commit. Suites stay hardware-free: chips are for scratch smoke scripts, never committed and never in `tests/`.
+Run it as `.okf/runbooks/testing.md` describes, under NTS and ZTS PHP before every commit; CI runs it on Ubuntu and macOS, PHP 8.4 to 8.6, NTS and ZTS. Suites stay hardware-free; `.okf/runbooks/hardware-smoke.md` has the live checks.
 
-Hardware truth: an ADXL343 at `0x53` on a Raspberry Pi 5's I2C bus 1 with INT1 on GPIO24 (gpiochip 0), and an ADXL345 on an FT232H over SPI with chip select on GPIO0 (D4), INT1 on GPIO1 (D5), INT2 on GPIO2 (D6). A skipped or faked read is not evidence for a register the chip has never answered.
+Hardware truth: an ADXL343 at `0x53` on a Raspberry Pi Zero 2 W's I2C bus 1 with INT1 on GPIO12, and an ADXL345 on an FT232H over SPI, chip select 3 (D7), INT1 on C0 and INT2 on C1. A reading is proven only by those chips.

@@ -3,72 +3,79 @@
 namespace DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support;
 
 use GeneralPurposeIO\Contracts\Digital\DigitalEdgeEvent;
+use GeneralPurposeIO\Contracts\Digital\SignalEdge;
 use GeneralPurposeIO\Digital\DigitalInputTransport;
 
-/** An INT line with scripted edges: pollEdges() drains `pending`, listen() hands over `listen_edges` one at a time. */
+/**
+ * An INT pin the chip drives. A Linux line wakes the loop through a stream, as the kernel's edge fd does; a sampled
+ * one, as on an FT232H, has no stream and is sampled by a timer.
+ */
 final class FakeInterruptPin extends DigitalInputTransport
 {
-    public bool $closed = false;
-
     public bool $level = false;
 
-    /** @var list<DigitalEdgeEvent> */
-    public array $pending = [];
+    /** @var list<DigitalEdgeEvent> edges the hardware holds until drained */
+    private array $held = [];
 
-    /** @var list<array{bool, bool}> */
-    public array $polls = [];
+    private int $seqno = 0;
 
-    /** @var list<DigitalEdgeEvent> edges only listen() hands over */
-    public array $listen_edges = [];
+    /** @var array{resource, resource}|null */
+    private ?array $pair = null;
 
-    /** @var list<array{int, bool, bool}> timeout and edge flags handed to listen() */
-    public array $listens = [];
+    public function __construct(int $pin, public readonly bool $wakes_the_loop = true)
+    {
+        parent::__construct($pin);
+
+        if ($wakes_the_loop) {
+            $this->pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_blocking($this->pair[0], false);
+        }
+    }
+
+    /** The chip sets the level; a change is an edge. */
+    public function drive(bool $level): void
+    {
+        if ($level === $this->level) {
+            return;
+        }
+
+        $this->level = $level;
+        $this->held[] = new DigitalEdgeEvent($this->device ?? 'fake', $this->pin, $level ? SignalEdge::RISING : SignalEdge::FALLING, hrtime(true), ++$this->seqno);
+
+        if (! is_null($this->pair)) {
+            fwrite($this->pair[1], 'e');
+        }
+    }
 
     public function read(): bool
     {
         return $this->level;
     }
 
-    public function pollEdges(bool $rising_events, bool $falling_events): array
-    {
-        $this->polls[] = [$rising_events, $falling_events];
-        $out = $this->pending;
-        $this->pending = [];
-
-        return $out;
-    }
-
-    public function listen(int $timeout, bool $rising_events, bool $falling_events): ?DigitalEdgeEvent
-    {
-        $this->listens[] = [$timeout, $rising_events, $falling_events];
-
-        return array_shift($this->listen_edges);
-    }
-
-    public function close(): void
-    {
-        $this->closed = true;
-    }
-
     protected function drainEdges(): array
     {
-        return [];
+        if (! is_null($this->pair)) {
+            while (fread($this->pair[0], 64) !== '') {
+                //
+            }
+        }
+
+        [$edges, $this->held] = [$this->held, []];
+
+        return $edges;
     }
 
     protected function awaitEdges(int $timeout_ms): void {}
 
     protected function edgeStreams(): array
     {
-        return [];
+        return is_null($this->pair) ? [] : [$this->pair[0]];
     }
 
     protected function samplingInterval(): ?float
     {
-        return null;
+        return is_null($this->pair) ? 0.005 : null;
     }
 
-    protected function release(): void
-    {
-        $this->closed = true;
-    }
+    protected function release(): void {}
 }

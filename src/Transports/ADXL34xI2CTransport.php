@@ -2,45 +2,30 @@
 
 namespace DeptOfScrapyardRobotics\Sensors\ADXL34x\Transports;
 
-use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL34xException;
-use GeneralPurposeIO\Contracts\I2C\I2CTransport;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\Enums\ADXL34xRegister;
 use GeneralPurposeIO\Contracts\Digital\DigitalInTransport;
+use GeneralPurposeIO\Contracts\I2C\I2CTransport;
+use GeneralPurposeIO\Contracts\NutsAndBolts\Transaction;
 
-class ADXL34xI2CTransport extends ADXL34xDataTransport
+/**
+ * I2C: the register byte alone starts a read or a write, and the chip steps to the next register on each byte. A read
+ * follows its register byte with a repeated START.
+ */
+class ADXL34xI2CTransport extends ADXL34xTransport
 {
-    public function __construct(
-        protected I2CTransport $transport,
-        ?DigitalInTransport $int1 = null,
-        ?DigitalInTransport $int2 = null,
-    ) {
-        parent::__construct($int1, $int2);
+    public function __construct(I2CTransport $bus, ?DigitalInTransport $int1 = null, ?DigitalInTransport $int2 = null)
+    {
+        parent::__construct($bus, $int1, $int2);
     }
 
-    protected function getData(int $register, int $length): array
+    protected function addressing(ADXL34xRegister $register, bool $read, int $length): string
     {
-        $bytes = $this->transport->writeRead([$this->getLowByte($register)], $length);
-
-        if ($bytes === false) {
-            throw ADXL34xException::readFailed($register, $length);
-        }
-
-        if (count($bytes) < $length) {
-            throw ADXL34xException::shortRead($register, $length, count($bytes));
-        }
-
-        return array_values($bytes);
+        return chr($register->value);
     }
 
-    protected function sendData(int $register, array $data): int
+    /** At I2C speeds the STOP and the next START take longer than the FIFO needs to pop. */
+    protected function popFifo(Transaction $transaction): Transaction
     {
-        $payload = [$this->getLowByte($register), ...$data];
-
-        return $this->transport->write($payload);
-    }
-
-    /** Nothing to release: the slave transport is a view on a connection the I2C driver owns. */
-    protected function closeMain(): void
-    {
-        //
+        return $transaction;
     }
 }

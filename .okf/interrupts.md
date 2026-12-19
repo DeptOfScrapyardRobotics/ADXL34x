@@ -1,123 +1,75 @@
 ---
 type: Guide
 title: Interrupts
-description: Subscribe to the chip's interrupt functions through $adxl->interrupts() — edge-driven on wired INT lines, INT_SOURCE polling on unwired ones, poll(), blocking wait() or an event-loop timer interchangeably.
-tags: [interrupts, int1, int2, data-ready, tap, activity, free-fall, event-loop]
+description: The chip's eight interrupt functions through $adxl->interrupts() — enabling and routing, handlers, poll(), wait(), and the event loop, where wired pins wake it, sampled or unwired pins get a timer, and every event is mailed.
+resource: src/ADXL34xInterrupts.php
+tags: [interrupts, int1, int2, data-ready, tap, activity, free-fall, event-loop, mail]
 status: draft
-generated: { by: claude-opus/5.5, at: 2026-10-04T17:49:45Z }
+generated: { by: claude-opus/5.5, at: 2026-12-15T12:00:00Z }
 sources:
   - id: interrupts
-    resource: src/ADXL345/ADXL345Interrupts.php
-    title: ADXL345Interrupts
+    resource: src/ADXL34xInterrupts.php
+    title: ADXL34xInterrupts
   - id: event
-    resource: src/ADXL345/ADXL345InterruptEvent.php
-    title: ADXL345InterruptEvent
+    resource: src/ADXL34xInterruptEvent.php
+    title: ADXL34xInterruptEvent
   - id: function
-    resource: src/ADXL345/Enums/ADXL345InterruptFunction.php
-    title: ADXL345InterruptFunction
-  - id: api
-    resource: src/ADXL345/Concerns/ADXL345API.php
-    title: ADXL345API — routing cache, INT_MAP, INT_SOURCE, event registers
+    resource: src/Enums/ADXL34xInterruptFunction.php
+    title: ADXL34xInterruptFunction
   - id: transport
-    resource: src/Transports/ADXL34xDataTransport.php
-    title: ADXL34xDataTransport::interruptPin()
-  - id: tests
-    resource: tests/ADXL345/ADXL345InterruptsTest.php
-    title: interrupt tests
-  - id: digital-input
-    resource: vendor/gpio/digital/DigitalInputTransport.php
-    title: gpio/digital DigitalInputTransport — one unread-edge queue per pin
+    resource: src/Transports/ADXL34xTransport.php
+    title: ADXL34xTransport::interruptPin()
 ---
 
 # Pieces
 
 | Piece | Role |
 |---|---|
-| `ADXL345InterruptFunction` | enum, one case per bit: `DATA_READY` 7 … `OVERRUN` 0; `property()` → breakout field[^function] |
-| `ADXL345InterruptFunctions` | INT_ENABLE (0x2E) and INT_SOURCE (0x30) shape; `has()`, `functions()` bit 7 first |
-| `ADXL345InterruptMap` | INT_MAP (0x2F); set bit → INT2, clear → INT1; `pinFor()` → 1 \| 2 |
-| `ADXL345InterruptEvent` | readonly `function`, `pin`, `timestamp_ns`[^event] |
-| `ADXL345Interrupts` | dispatcher; one per chip via `$adxl->interrupts(?string $name)`[^interrupts] |
-| `ADXL34xDataTransport::interruptPin(1\|2)` | wired `DigitalInTransport` or null; 3+ throws[^transport] |
+| `ADXL34xInterruptFunction` | one case per bit: `DATA_READY` 7, `SINGLE_TAP`, `DOUBLE_TAP`, `ACTIVITY`, `INACTIVITY`, `FREE_FALL`, `WATERMARK`, `OVERRUN` 0[^function] |
+| `ADXL34xInterruptLine` | `INT1`, `INT2` |
+| `ADXL34xInterrupts` | the dispatcher, one per chip: `$adxl->interrupts(?string $name)`, named for the chip's slug unless given a name[^interrupts] |
+| `ADXL34xInterruptEvent` | one function that fired: `source`, `function`, `line`, `timestamp_ns`, `status` (ACT_TAP_STATUS), `readings`; a `NamedSignal` mailed as `<source>.<function>`, such as `adxl343.single_tap`[^event] |
+| `ADXL34xTransport::interruptPin($line)` | the wired `DigitalInTransport`, or null[^transport] |
 
-# Subscribe
+# Enabling and routing
 
-`on(fn, Closure)` stacks handlers; `off(fn)` drops all, `off(fn, handler)` drops one; `handlers(fn)`. What fires = enable mask (`active_interrupts`); which line = `interrupt_map`.
+INT_ENABLE says what fires; INT_MAP says on which pin. `enable(...$functions)` and `disable(...)` change only the functions named; `route($line, ...$functions)` moves only those. Each is one write. `setInterruptsActiveLow()` sets INT_INVERT; the dispatcher listens for the matching edge.
 
-# One check (poll)
+# Handlers and checks
 
-1. routing = enable mask + map, cached. Enable empty → return, zero reads.
-2. routed lines = pins of enabled functions.
-3. each wired routed line → `pollEdges(!active_low, active_low)`; edge → remember its timestamp.
-4. no unwired routed line and no edge → return, zero reads.
-5. else one INT_SOURCE read → every fired **enabled** function → event (pin from map, timestamp = that line's edge or `hrtime`) → handlers inline.[^interrupts]
+`on($function, $handler)` adds a handler; `off($function, ?$handler)` drops one, or all for that function.
 
-Returns events dispatched. Edge timestamp: kernel CLOCK_MONOTONIC on Linux, MPSSE sample time on FT232H (10 ms sampling → event gaps jitter ± one sample).
+One check reads ACT_TAP_STATUS and INT_SOURCE in one transaction, so the status that explains a tap or activity is read before INT_SOURCE clears it. Every enabled function INT_SOURCE reports becomes an event and runs its handlers. DATA_READY, WATERMARK and OVERRUN clear only when the samples are read, so the check reads them (`drain()`) and the event carries them, oldest first. While a wired pin is still asserted after a check, something fired meanwhile without a new edge, and it checks again, at most eight times.
 
-# Cache
+INT_SOURCE powers up with WATERMARK set; only enabled functions become events, so that bit never does unless WATERMARK is enabled.
 
-API trait keeps `_interrupt_enable`, `_interrupt_map`, `_interrupt_active_low`. Setters + getters of INT_ENABLE, INT_MAP, DATA_FORMAT refresh them. First use reads each once; INT_MAP only once something enabled; DATA_FORMAT only once a routed line wired.[^api] Changes through chip properties apply next check.
-
-# wait(timeout_ms, poll_interval_us = 1_000)
-
-Loop: `poll()`; events → return. Exactly one routed line and it wired → `listen(remaining ms)` on it; edge → INT_SOURCE → dispatch. Else `usleep(min(interval, remaining))`. Deadline → `[]`. With a loop bound to the pin's driver, the pin's `listen()` suspends a fiber or borrows the loop (framework behaviour).
-
-# every(Loop $loop, float $interval_s = 0.01): Timer
-
-`$loop->every($interval_s, fn () => $this->poll(), $this->name)`. Default name `adxl345.interrupts` / `adxl343.interrupts`; `interrupts('left.adxl345')` renames, so two chips keep two timers. Same name again replaces the timer (loop registry). `stop(Loop)` → `$loop->forget($name)`. Handlers are the delivery; the timer drops poll()'s return value.[^interrupts]
-
-App loop: `app('event-loop')`. Wired line → a tick reads nothing unless the line edged.
-
-poll / wait / every share handlers + dispatcher → interleave freely.[^tests]
-
-# Clearing
-
-INT_SOURCE read clears single tap, double tap, activity, inactivity, free fall. DATA_READY, watermark, overrun clear only on data read.
-
-- polled line, handler not reading data → `data_ready` event every check
-- wired line, data unread → line stays asserted → no new edge → no further events
-
-DATA_READY handler reads data (`acceleration()` / `raw()`). One INT_SOURCE read serves both lines, so the dispatcher emits every enabled fired function, including ones routed to a wired line not yet edged. Latched functions: once. Level functions: may come again on that line's edge if data still unread.
-
-# Shared INT line
-
-gpio/digital 0.10 keeps one unread-edge queue per pin; `pollEdges()` / `listen()` take from it, `watch()` mails a copy and leaves it queued.[^digital-input] App can `watch()` a wired INT line without starving the dispatcher. (0.8 dock: both drained the same edges.)
-
-# Event registers
-
-| Property | Register | Unit |
+| Call | Waits | Checks |
 |---|---|---|
-| `tap_threshold` | 0x1D | 62.5 mg |
-| `tap_duration` | 0x21 | 625 µs |
-| `tap_latency` | 0x22 | 1.25 ms; 0 disables double tap |
-| `tap_window` | 0x23 | 1.25 ms; 0 disables double tap |
-| `activity_threshold` | 0x24 | 62.5 mg |
-| `inactivity_threshold` | 0x25 | 62.5 mg |
-| `inactivity_time` | 0x26 | 1 s |
-| `free_fall_threshold` | 0x28 | 62.5 mg; 0x05–0x09 recommended |
-| `free_fall_time` | 0x29 | 5 ms; 0x14–0x46 recommended |
-| `activity_control` | 0x27 | `ADXL345ActivityControl`: act ac, act X/Y/Z, inact ac, inact X/Y/Z |
-| `tap_axes` | 0x2A | `ADXL345TapAxes`: suppress, X, Y, Z |
+| `poll()` | never | when a wired pin edged or sits asserted, or always when a routed pin is unwired |
+| `wait($timeout_ms)` | until something fires or the timeout | with one routed pin, wired: in the pin's `listen()`; otherwise every `$poll_interval_us` (1 ms) |
 
-Int properties: 0–255 else `registerOutOfRange`.[^api] Tap / activity / free fall never fire at power-on zeros.
+# On the event loop
+
+`attach($loop, $interval_s = 0.01)` puts the dispatcher on the loop under its name, as a `Wakeable` and `Pumpable` resource. A routed pin whose transport `WakesOnEdges` (a Linux GPIO line) wakes the loop itself and costs nothing while quiet. While any routed pin cannot (an FT232H pin is sampled, an unwired one has no pin), a timer named `<name>.sampler` checks every `$interval_s`. Enabling, disabling or rerouting adds or removes the timer to match (`rerouted()`). A first check runs at once, so a pin already asserted is served.
+
+Every event found on the loop is mailed on the next pump; handlers run too. `detach()` takes the dispatcher and its timer off the loop.
 
 # Live reference
 
-12.5 Hz, DATA_READY + handler reading data:
+2026-12-15, DATA_READY at 100 Hz for `wait()` and at 25 Hz on the loop.
 
-| Bench | Routing | wait() gaps | every() 2 s |
-|---|---|---|---|
-| Pi 5, ADXL343 I2C, INT1 → GPIO24 | INT1: 7 edges / 600 ms; INT2: 0 on GPIO24 | 78.6 ms steady | 25 events |
-| FT232H, ADXL345 SPI, INT1 → D5, INT2 → D6 | each line edges only its own pin | 68–83 ms (sampled) | 26 events |
+| | ADXL343, INT1 on a Pi Zero 2 W line | ADXL345, INT1 and INT2 on FT232H C0 and C1 |
+|---|---|---|
+| `wait()` returns after the edge | 1.5 ms: the two reads that clear the pin | 0.3 to 1.5 ms after the sampled edge |
+| On the loop, 2 s at 25 Hz | 51 events, 39.05 ms apart (39.04 to 39.06), no timer | 53 events, median 39.34 ms apart (30.0 to 45.2), the 10 ms sampler |
+
+The first `wait()` in a PHP process without opcache took 7.8 ms longer on the Pi Zero: it compiles the 15 classes the pin's `listen()` and the dispatcher use.
 
 # Related
 
-* [chip-settings](/chip-settings.md) · [connecting](/connecting.md) · [hardware smoke](/runbooks/hardware-smoke.md)
+* [registers](/registers.md) · [measuring](/measuring.md) · [wiring config](/wiring-config.md)
 
-[^interrupts]: ADXL345Interrupts
-[^event]: ADXL345InterruptEvent
-[^function]: ADXL345InterruptFunction
-[^api]: ADXL345API — routing cache, INT_MAP, INT_SOURCE, event registers
-[^transport]: ADXL34xDataTransport::interruptPin()
-[^tests]: interrupt tests
-[^digital-input]: gpio/digital DigitalInputTransport — one unread-edge queue per pin
+[^interrupts]: ADXL34xInterrupts
+[^event]: ADXL34xInterruptEvent
+[^function]: ADXL34xInterruptFunction
+[^transport]: ADXL34xTransport::interruptPin()

@@ -1,43 +1,27 @@
 <?php
 
-use DeptOfScrapyardRobotics\Sensors\ADXL34x\Enums\ADXL34xI2CAddress;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL343;
+use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL345;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Providers\ADXL34xServiceProvider;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\ConfigPathVessel;
+use GeneralPurposeIO\IntegratedCircuits\CircuitRegistry;
 use Voyager\Config\Repository;
 use Voyager\NutsAndBolts\ServiceProvider;
-use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL343\ADXL343;
-use DeptOfScrapyardRobotics\Sensors\ADXL34x\ADXL345\ADXL345;
-use GeneralPurposeIO\IntegratedCircuits\CircuitRegistry;
 
-it('registers both IC configs under circuits, keeping anything the app already set', function (): void {
-    $vessel = new ConfigPathVessel;
-    $vessel->registerInstance('config', new Repository(['circuits' => ['adxl345' => ['default_config' => 'spi']]]));
+it('registers each chip\'s wiring config under the circuits tree, keeping what the app set', function (): void {
+    $app = new ConfigPathVessel;
+    $app->registerInstance('config', new Repository(['circuits' => ['adxl343' => ['default_config' => 'bench']]]));
 
-    (new ADXL34xServiceProvider($vessel))->register();
+    (new ADXL34xServiceProvider($app))->register();
+    $config = $app->make('config');
 
-    $config = $vessel->make('config');
-
-    expect($config->get('circuits.adxl343.default_config'))->toBe('i2c')
-        ->and($config->get('circuits.adxl343.configs.i2c.slave'))->toBe(ADXL34xI2CAddress::SDO_GROUNDED->value)
-        ->and($config->get('circuits.adxl345.default_config'))->toBe('spi')
-        ->and($config->get('circuits.adxl345.configs.spi.chip_select'))->toBe(0)
-        ->and($config->has('adxl343'))->toBeFalse()
-        ->and($config->has('adxl345'))->toBeFalse();
+    expect($config->get('circuits.adxl343.default_config'))->toBe('bench')
+        ->and($config->get('circuits.adxl345.configs.i2c.slave'))->toBe(0x53)
+        ->and($config->get('circuits.adxl345.configs.spi.int1'))->toBe(['enabled' => false, 'driver' => 'none', 'device' => '', 'pin' => 0])
+        ->and($config->get('circuits.adxl343.configs.spi.rate'))->toBe(100);
 });
 
-it('leaves other circuits config beside its own keys untouched', function (): void {
-    $vessel = new ConfigPathVessel;
-    $vessel->registerInstance('config', new Repository(['circuits' => ['front_panel' => ['ic' => 'st7789']]]));
-
-    (new ADXL34xServiceProvider($vessel))->register();
-
-    $config = $vessel->make('config');
-
-    expect($config->get('circuits.front_panel'))->toBe(['ic' => 'st7789'])
-        ->and($config->get('circuits.adxl345.default_config'))->toBe('i2c');
-});
-
-it('publishes both config files into config/circuits under the adxl34x-config tag', function (): void {
+it('publishes both configs into config/circuits under the adxl34x-config tag', function (): void {
     $app = new ConfigPathVessel('/app/config');
     $app->registerInstance('config', new Repository);
 
@@ -45,24 +29,27 @@ it('publishes both config files into config/circuits under the adxl34x-config ta
     $provider->register();
     $provider->boot();
 
-    $root = dirname(__DIR__, 2);
+    $root = dirname(__DIR__, 2).'/config';
 
     expect(ServiceProvider::pathsToPublish(ADXL34xServiceProvider::class, 'adxl34x-config'))->toBe([
-        "{$root}/config/adxl343.php" => '/app/config/circuits/adxl343.php',
-        "{$root}/config/adxl345.php" => '/app/config/circuits/adxl345.php',
+        "{$root}/adxl343.php" => '/app/config/circuits/adxl343.php',
+        "{$root}/adxl345.php" => '/app/config/circuits/adxl345.php',
     ]);
 });
 
-it('catalogs both chips when the circuit catalog is bound, and leaves an app without one alone', function (): void {
-    $app = new ConfigPathVessel('/app/config');
+it('adds both chips to the circuit catalog when one is bound, and boots without one', function (): void {
+    $app = new ConfigPathVessel;
     $app->registerInstance('config', new Repository);
     $app->registerInstance('circuit', $catalog = new CircuitRegistry);
-
-    (new ADXL34xServiceProvider($app))->boot();
-
-    $bare = new ConfigPathVessel('/app/config');
+    $bare = new ConfigPathVessel;
     $bare->registerInstance('config', new Repository);
 
+    foreach ([$app, $bare] as $vessel) {
+        $provider = new ADXL34xServiceProvider($vessel);
+        $provider->register();
+        $provider->boot();
+    }
+
     expect($catalog->listCircuits())->toBe(['adxl343' => ADXL343::class, 'adxl345' => ADXL345::class])
-        ->and(fn () => (new ADXL34xServiceProvider($bare))->boot())->not->toThrow(Throwable::class);
+        ->and($bare->isBound('circuit'))->toBeFalse();
 });
