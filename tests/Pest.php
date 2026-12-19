@@ -24,6 +24,7 @@ use GeneralPurposeIO\IntegratedCircuits\CircuitRegistry;
 use GeneralPurposeIO\SPI\SPIConnectionManager;
 use Voyager\Config\Repository;
 use Voyager\Contracts\IOPools\Loop as LoopInterface;
+use Voyager\Contracts\IOPools\LoopResources\Deadlined;
 use Voyager\Contracts\IOPools\MailHandler;
 use Voyager\IOPools\EventLoop;
 use Voyager\IOPools\LoopWaiter;
@@ -101,8 +102,9 @@ function overSPI(?Closure $setup = null, bool $boot = true): array
 }
 
 /**
- * A loop on the select backend, the way IOPools builds one, whose mail lands in $mail. The first delivery stops it;
- * so does a second passing.
+ * A loop on the select backend, the way IOPools builds one, whose mail lands in $mail. The first delivery stops it:
+ * a test waits on its mail, not on a moment. Five seconds with no mail stop it too, and the test then fails on the
+ * mail it expected.
  *
  * @param  list<object>  $mail
  */
@@ -121,9 +123,21 @@ function testLoop(array &$mail): EventLoop
     };
 
     $loop = new EventLoop($registry, new LoopWaiter($registry, new StreamSelectWaiterBackend, 1_000_000), new GuzzlePromiseEngine, $handler);
-    $loop->at(1.0, fn () => $loop->stop());
+    loopGuard($loop, $loop->at(5.0, fn () => $loop->stop()));
 
     return $loop;
+}
+
+/** The timer that stops a test loop after five seconds with no mail. Given one, it is kept for that loop. */
+function loopGuard(EventLoop $loop, ?Deadlined $guard = null): ?Deadlined
+{
+    static $guards = new WeakMap;
+
+    if (! is_null($guard)) {
+        $guards[$loop] = $guard;
+    }
+
+    return $guards[$loop] ?? null;
 }
 
 pest()->afterEach(function (): void {

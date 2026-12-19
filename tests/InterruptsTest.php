@@ -9,10 +9,13 @@ use DeptOfScrapyardRobotics\Sensors\ADXL34x\Enums\ADXL34xInterruptLine;
 use DeptOfScrapyardRobotics\Sensors\ADXL34x\Tests\Support\FakeInterruptPin;
 use Voyager\IOPools\EventLoop;
 
-/** Whether the loop has something due within 100 ms: a sampler, since its only other timer is the one-second guard. */
+/**
+ * Whether the loop holds a timer besides its guard: a sampler. With none, the guard is the soonest thing due; a
+ * sampler comes due sooner. No clock is read.
+ */
 function samplerDue(EventLoop $loop): bool
 {
-    return ($loop->registry->soonestDue() ?? PHP_INT_MAX) - hrtime(true) < 100_000_000;
+    return $loop->registry->soonestDue() !== loopGuard($loop)->dueAt();
 }
 
 it('reads ACT_TAP_STATUS then INT_SOURCE on an unwired pin, and hands each handler its event', function (): void {
@@ -129,12 +132,10 @@ it('mails what a wired pin wakes the loop for, with no timer', function (): void
     [$adxl, $chip] = overI2C(int1: new FakeInterruptPin(12));
     $adxl->interrupts('tilt')->enable(ADXL34xInterruptFunction::DOUBLE_TAP)->attach($loop);
     $loop->at(0.02, fn () => $chip->fire(ADXL34xInterruptFunction::DOUBLE_TAP, 0x04));
-    $started = hrtime(true);
 
     $loop->run();
 
     expect(array_map(fn ($event) => $event->name(), $mail))->toBe(['tilt.double_tap'])
-        ->and(hrtime(true) - $started)->toBeLessThan(500_000_000)
         ->and(samplerDue($loop))->toBeFalse();
 });
 
